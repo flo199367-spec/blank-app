@@ -1,0 +1,21 @@
+{
+    "interest_rate": 0.01,
+    "children": {
+        "Child 1": {
+            "balance": 0.0,
+            "transactions": [],
+            "last_interest": "2026-04-20T18:33:56.098849"
+        },
+        "Mina": {
+            "balance": 10.0,
+            "transactions": [
+                {
+                    "date": "2026-04-20",
+                    "type": "Deposit",
+                    "amount": 10.0
+                }
+            ],
+            "last_interest": "2026-04-20T18:34:07.707063"
+        }
+    }
+}
