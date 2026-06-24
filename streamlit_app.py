@@ -1,73 +1,90 @@
 import streamlit as st
-from datetime import datetime, timedelta
-import json
-import os
+from datetime import datetime, timedelta, timezone
 import pandas as pd
+from supabase import create_client
+
+# ----------------------------
+# SUPABASE
+# ----------------------------
+supabase = create_client(
+    st.secrets["SUPABASE_URL"],
+    st.secrets["SUPABASE_KEY"]
+)
 
 st.set_page_config(page_title="Taschengeld Tracker", layout="centered")
 
-DATA_FILE = "taschengeld_data.json"
+
+try:
+    res = supabase.table("settings").select("*").limit(1).execute()
+except Exception as e:
+    st.error("❌ Supabase connection failed")
+    st.exception(e)
 
 # ----------------------------
-# LOAD / SAVE
+# LOAD DATA
 # ----------------------------
 def load_data():
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r") as f:
-            data = json.load(f)
+    settings = supabase.table("settings") \
+        .select("*") \
+        .eq("key", "interest_rate") \
+        .execute().data
 
-        # 🔧 MIGRATION: old format → new format
-        if "children" not in data:
-            data = {
-                "interest_rate": data.get("interest_rate", 0.01),
-                "children": {
-                    "Child 1": {
-                        "balance": data.get("balance", 0.0),
-                        "transactions": data.get("transactions", []),
-                        "last_interest": datetime.now().isoformat()
-                    }
-                }
-            }
+    children_res = supabase.table("children").select("*").execute()
 
-        # convert timestamps
-        for name in data["children"]:
-            data["children"][name]["last_interest"] = datetime.fromisoformat(
-                data["children"][name]["last_interest"]
-            )
+    interest_rate = float(settings[0]["value"]) if settings else 0.01
 
-        return data
+    children_res = supabase.table("children").select("*").execute().data
+    tx_res = supabase.table("transactions").select("*").execute().data
+
+    # group transactions by child
+    tx_by_child = {}
+    for tx in tx_res:
+        tx_by_child.setdefault(tx["child_name"], []).append(tx)
+
+    children = {}
+
+    for c in children_res:
+        children[c["name"]] = {
+            "balance": c["balance"],
+            "last_interest": datetime.fromisoformat(c["last_interest"]),
+            "transactions": tx_by_child.get(c["name"], [])
+        }
 
     return {
-        "interest_rate": 0.01,
-        "children": {
-            "Child 1": {
-                "balance": 0.0,
-                "transactions": [],
-                "last_interest": datetime.now()
-            }
-        }
+        "interest_rate": interest_rate,
+        "children": children
     }
-
-
-def save_data():
-    data = {
-        "interest_rate": st.session_state.interest_rate,
-        "children": {}
-    }
-
-    for name, c in st.session_state.children.items():
-        data["children"][name] = {
-            "balance": c["balance"],
-            "transactions": c["transactions"],
-            "last_interest": c["last_interest"].isoformat()
-        }
-
-    with open(DATA_FILE, "w") as f:
-        json.dump(data, f, indent=4)
 
 
 # ----------------------------
-# INIT
+# SAVE DATA
+# ----------------------------
+def save_child(name, child):
+    supabase.table("children").upsert({
+        "name": name,
+        "balance": child["balance"],
+        "last_interest": child["last_interest"].isoformat()
+    }).execute()
+
+
+def add_transaction(name, tx):
+    supabase.table("transactions").insert({
+        "child_name": name,
+        "date": tx["date"],
+        "type": tx["type"],
+        "amount": tx["amount"]
+    }).execute()
+
+
+def save_interest_rate(rate):
+    supabase.table("settings").upsert({
+        "key": "interest_rate",
+        "value": str(rate)
+    }).execute()
+
+
+# ----------------------------
+# INIT SESSION STATE
 # ----------------------------
 if "loaded" not in st.session_state:
     data = load_data()
@@ -75,62 +92,69 @@ if "loaded" not in st.session_state:
     st.session_state.children = data["children"]
     st.session_state.loaded = True
 
+
 # ----------------------------
-# TITLE
+# UI SETUP
 # ----------------------------
 st.title("💰 Taschengeld Tracker")
 
-# ----------------------------
-# CHILD SELECTOR
-# ----------------------------
-child_names = list(st.session_state.children.keys())
+children = st.session_state.children
+child_names = list(children.keys())
+
+if not children:
+    st.warning("No children found. Please create one first.")
+    st.stop()
+
 selected_child = st.selectbox("👶 Select child", child_names)
-child = st.session_state.children[selected_child]
+child = children[selected_child]
 
-# ----------------------------
-# TIME SIMULATION
-# ----------------------------
-#st.subheader("⏳ Time Simulation")
-#use_sim = st.checkbox("Use simulated date")
+now = datetime.now(timezone.utc)
 
-#if use_sim:
-#    sim_date = st.date_input("Select date")
-#    now = datetime.combine(sim_date, datetime.min.time())
-#else:
-now = datetime.now()
 
 # ----------------------------
 # INTEREST RATE
 # ----------------------------
 st.subheader("📈 Weekly Interest Rate")
-rate = st.slider(
+
+rate_pct = st.slider(
     "Interest (%)",
-    0.0, 10.0,
+    0.0,
+    10.0,
     st.session_state.interest_rate * 100,
     0.1
 )
-st.session_state.interest_rate = rate / 100
+
+new_rate = rate_pct / 100
+
+if st.button("Save interest rate"):
+    st.session_state.interest_rate = new_rate
+    save_interest_rate(new_rate)
+    st.success("Saved")
+
 
 # ----------------------------
-# APPLY INTEREST (FIXED)
+# APPLY INTEREST (SAFE VERSION)
 # ----------------------------
-interest_applied = False
+weeks_due = (now - child["last_interest"]).days // 7
 
-while (now - child["last_interest"]).days >= 7:
+for _ in range(weeks_due):
     interest = child["balance"] * st.session_state.interest_rate
     child["balance"] += interest
 
-    child["transactions"].append({
+    tx = {
         "date": child["last_interest"].strftime("%Y-%m-%d"),
         "type": "Interest",
         "amount": round(interest, 2)
-    })
+    }
+
+    child["transactions"].append(tx)
+    add_transaction(selected_child, tx)
 
     child["last_interest"] += timedelta(days=7)
-    interest_applied = True
 
-if interest_applied:
-    save_data()
+if weeks_due > 0:
+    save_child(selected_child, child)
+
 
 # ----------------------------
 # BALANCE
@@ -138,109 +162,112 @@ if interest_applied:
 st.subheader("💵 Balance")
 st.metric("Current Balance (€)", round(child["balance"], 2))
 
+
 # ----------------------------
-# MONTHLY INTEREST (€)
+# FORECAST
 # ----------------------------
-def monthly_interest_euro(balance, weekly_rate):
-    monthly_growth = (1 + weekly_rate) ** 4 - 1
-    return balance * monthly_growth
+def forecast(balance, rate, weeks=52):
+    data = []
+    for w in range(weeks + 1):
+        data.append({"week": w, "amount": balance * (1 + rate) ** w})
+    return pd.DataFrame(data)
 
-st.subheader("💶 Monthly Interest (Forecast)")
 
-monthly_income = monthly_interest_euro(
-    child["balance"],
-    st.session_state.interest_rate
-)
+st.subheader("📊 1-Year Forecast")
 
-st.metric(
-    label="Estimated Interest per Month",
-    value=f"{monthly_income:.2f} €"
-)
+df = forecast(child["balance"], st.session_state.interest_rate)
+st.line_chart(df.set_index("week"))
 
-st.caption("Assumes no deposits/withdrawals, only compound interest.")
 
 # ----------------------------
 # ADD MONEY
 # ----------------------------
 st.subheader("➕ Add Money")
-deposit = st.number_input("Deposit (€)", min_value=0.0, step=1.0)
 
-if st.button("Add"):
+deposit = st.number_input("Deposit (€)", min_value=0.0, step=1.0, key="deposit")
+
+if st.button("Add Money"):
     if deposit > 0:
         child["balance"] += deposit
-        child["transactions"].append({
+
+        tx = {
             "date": now.strftime("%Y-%m-%d"),
             "type": "Deposit",
             "amount": deposit
-        })
-        save_data()
+        }
+
+        child["transactions"].append(tx)
+
+        save_child(selected_child, child)
+        add_transaction(selected_child, tx)
+
         st.success("Added money")
+        st.rerun()
+
 
 # ----------------------------
 # WITHDRAW
 # ----------------------------
 st.subheader("➖ Withdraw Money")
-withdraw = st.number_input("Withdraw (€)", min_value=0.0, step=1.0)
 
-if st.button("Withdraw"):
+withdraw = st.number_input("Withdraw (€)", min_value=0.0, step=1.0, key="withdraw")
+
+if st.button("Withdraw Money"):
     if withdraw > child["balance"]:
         st.error("Not enough balance!")
     elif withdraw > 0:
         child["balance"] -= withdraw
-        child["transactions"].append({
+
+        tx = {
             "date": now.strftime("%Y-%m-%d"),
             "type": "Withdraw",
             "amount": -withdraw
-        })
-        save_data()
+        }
+
+        child["transactions"].append(tx)
+
+        save_child(selected_child, child)
+        add_transaction(selected_child, tx)
+
         st.success("Withdrawn")
+        st.rerun()
 
-# ----------------------------
-# FORECAST GRAPH
-# ----------------------------
-def generate_forecast(balance, weekly_rate, weeks=52):
-    values = []
-    current = balance
-
-    for week in range(weeks + 1):
-        values.append({"week": week, "amount": current})
-        current += current * weekly_rate
-
-    return pd.DataFrame(values)
-
-st.subheader("📊 1-Year Forecast")
-
-forecast_df = generate_forecast(
-    child["balance"],
-    st.session_state.interest_rate
-)
-
-st.line_chart(forecast_df.set_index("week"))
 
 # ----------------------------
 # TRANSACTIONS
 # ----------------------------
 st.subheader("📜 Transactions")
-st.write(child["transactions"])
+st.dataframe(child["transactions"])
+
 
 # ----------------------------
 # ADD CHILD
 # ----------------------------
 st.subheader("➕ Add New Child")
+
 new_child = st.text_input("Child name")
 
 if st.button("Create Child"):
-    if new_child and new_child not in st.session_state.children:
-        st.session_state.children[new_child] = {
+    if new_child and new_child not in children:
+
+        children[new_child] = {
             "balance": 0.0,
             "transactions": [],
-            "last_interest": datetime.now()
+            "last_interest": now
         }
-        save_data()
+
+        supabase.table("children").insert({
+            "name": new_child,
+            "balance": 0.0,
+            "last_interest": now.isoformat()
+        }).execute()
+
         st.success(f"Created {new_child}")
+        st.rerun()
+
 
 # ----------------------------
 # DEBUG
 # ----------------------------
 with st.expander("🔍 Debug Info"):
-    st.write("Last interest:", child["last_interest"])
+    st.write(st.session_state)
